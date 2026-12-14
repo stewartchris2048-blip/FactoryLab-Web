@@ -1,0 +1,159 @@
+name: Build Chromebook Game
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: Private source repository (owner/name)
+        required: true
+        type: string
+      source_tag:
+        description: Source release tag
+        required: true
+        type: string
+      debug_mode:
+        description: Enable Godot debug export
+        type: boolean
+        default: false
+      low_memory:
+        description: Enable low-memory graphics
+        type: boolean
+        default: true
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GODOT_VERSION: "4.8"
+      DEBUG_MODE: ${{ inputs.debug_mode }}
+      LOW_MEMORY: ${{ inputs.low_memory }}
+    steps:
+      - name: Download private source
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
+          SOURCE_REPO: ${{ inputs.source_repo }}
+          SOURCE_TAG: ${{ inputs.source_tag }}
+        run: |
+          set -euo pipefail
+          gh release download "$SOURCE_TAG" --repo "$SOURCE_REPO" --pattern '*SourceCode.zip' --dir "$RUNNER_TEMP/source"
+          mapfile -t files < <(find "$RUNNER_TEMP/source" -name '*SourceCode.zip')
+          test "${#files[@]}" -eq 1
+          unzip -q "${files[0]}" -d "$RUNNER_TEMP/project"
+          PROJECT=$(find "$RUNNER_TEMP/project" -name project.godot -print -quit)
+          test -n "$PROJECT"
+          echo "PROJECT_DIR=$(dirname "$PROJECT")" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        id: godot-cache
+        with:
+          path: |
+            ~/godot
+            ~/.local/share/godot/export_templates
+          key: godot-web-${{ env.GODOT_VERSION }}-v1
+      - name: Install Godot and templates
+        if: steps.godot-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/godot ~/.local/share/godot/export_templates/${GODOT_VERSION}.stable
+          BASE="https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}-stable"
+          wget -q "$BASE/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip" -O godot.zip
+          unzip -q godot.zip -d ~/godot
+          mv ~/godot/Godot_v${GODOT_VERSION}-stable_linux.x86_64 ~/godot/godot
+          chmod +x ~/godot/godot
+          wget -q "$BASE/Godot_v${GODOT_VERSION}-stable_export_templates.tpz" -O templates.zip
+          unzip -q templates.zip
+          mv templates/* ~/.local/share/godot/export_templates/${GODOT_VERSION}.stable/
+      - name: Configure Chromebook export
+        run: |
+          rm -rf "$PROJECT_DIR/.godot"
+          python3 <<'PY'
+          import os,re
+          from pathlib import Path
+          p=Path(os.environ["PROJECT_DIR"])
+          config=p/"project.godot"
+          text=config.read_text()
+          text=re.sub(r'(?ms)^\[editor_plugins\][ \t]*\n.*?(?=^\[|\Z)', '', text)
+          def setting(section,key,value):
+              global text
+              m=re.search(r'(?m)^\['+re.escape(section)+r'\][ \t]*$',text)
+              if not m:
+                  text+=f'\n[{section}]\n{key}={value}\n'
+                  return
+              start=m.end()
+              nxt=re.search(r'(?m)^\[.*\]$',text[start:])
+              end=start+nxt.start() if nxt else len(text)
+              body=text[start:end]
+              pattern=r'(?m)^'+re.escape(key)+r'=.*$'
+              body=re.sub(pattern,lambda _:f'{key}={value}',body) if re.search(pattern,body) else body+f'\n{key}={value}\n'
+              text=text[:start]+body+text[end:]
+          low=os.environ['LOW_MEMORY']=='true'
+          for section,key,value in [
+              ('rendering','renderer/rendering_method','"gl_compatibility"'),
+              ('rendering','renderer/rendering_method.mobile','"gl_compatibility"'),
+              ('application','run/max_fps','30'),
+              ('display','window/size/viewport_width','640' if low else '960'),
+              ('display','window/size/viewport_height','360' if low else '540'),
+              ('display','window/stretch/mode','"viewport"')]:
+              setting(section,key,value)
+          if low:
+              for key,value in [('anti_aliasing/quality/msaa_3d','0'),('anti_aliasing/quality/msaa_2d','0'),('lights_and_shadows/positional_shadow/atlas_size','1024'),('lights_and_shadows/directional_shadow/size','1024'),('textures/default_filters/use_nearest_mipmap_filter','true')]:
+                  setting('rendering',key,value)
+          config.write_text(text)
+          (p/'export_presets.cfg').write_text("""[preset.0]
+          name="Chromebook"
+          platform="Web"
+          runnable=true
+          dedicated_server=false
+          export_filter="all_resources"
+          include_filter=""
+          exclude_filter="PreloadBackups/*"
+          export_path=""
+          encrypt_pck=false
+          encrypt_directory=false
+          [preset.0.options]
+          variant/extensions_support=false
+          variant/thread_support=false
+          vram_texture_compression/for_desktop=true
+          vram_texture_compression/for_mobile=false
+          html/export_icon=true
+          html/canvas_resize_policy=2
+          html/focus_canvas_on_start=true
+          progressive_web_app/enabled=false
+          """)
+          PY
+      - name: Import and export
+        run: |
+          mkdir -p web-build
+          ~/godot/godot --headless --path "$PROJECT_DIR" --editor --import
+          MODE=--export-release
+          if [ "$DEBUG_MODE" = true ]; then MODE=--export-debug; fi
+          ~/godot/godot --headless --path "$PROJECT_DIR" "$MODE" Chromebook "$GITHUB_WORKSPACE/web-build/index.html"
+          test -s web-build/index.html
+          test -s web-build/index.wasm
+          test -s web-build/index.pck
+          (cd web-build && zip -qr ../web.zip .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Chromebook-game
+          path: web-build/
+          retention-days: 3
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: web-build
+      - name: Update existing playable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload playable web.zip --clobber --repo "$GITHUB_REPOSITORY"
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deployment
