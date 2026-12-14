@@ -1,0 +1,42 @@
+name: Publish game
+on:
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Download current web export
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download playable --repo "$GITHUB_REPOSITORY" --pattern web.zip --dir /tmp
+          python3 - <<'PY'
+          import zipfile, pathlib, shutil
+          root = pathlib.Path('/tmp/export')
+          with zipfile.ZipFile('/tmp/web.zip') as z:
+              z.extractall(root)
+          candidates = list(root.rglob('index.html'))
+          if len(candidates) != 1:
+              raise SystemExit('Expected exactly one index.html in web.zip')
+          shutil.copytree(candidates[0].parent, 'site')
+          if not list(pathlib.Path('site').glob('*.wasm')) or not list(pathlib.Path('site').glob('*.pck')):
+              raise SystemExit('Missing Godot WASM or PCK')
+          PY
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - uses: actions/deploy-pages@v4
+        id: deployment
